@@ -5,6 +5,12 @@ Usage:
     python3 server.py -h
     python3 server.py -p 8080
 
+Sprint 5 adds stateful reconnection: when a player's connection drops
+abruptly (FIN, RST, send failure) mid-match, the server keeps the board,
+scores and turn for a grace period (default 60 s), tells the opponent, and
+lets the same alias rejoin and receive STATE_RESUME. A deliberate 'quit'
+(DISCONNECT frame) is still an immediate forfeit.
+
 Architecture (docs/concurrency_design.md): one thread, one
 selectors.DefaultSelector event loop, non-blocking sockets, a per-connection
 receive buffer with an incremental frame decoder, and a per-connection
@@ -35,6 +41,7 @@ from network_transport import (MAX_FRAME_SIZE, build_message,
 
 logger = logging.getLogger("C4_Server")
 
+DEFAULT_GRACE = 60.0         # seconds a dropped player may rejoin
 HANDSHAKE_TIMEOUT = 10.0     # seconds to send a valid CONNECT
 FLUSH_TIMEOUT = 2.0          # max wait to flush final frames before closing
 MAX_TX_BUF = 65536           # peer that stops reading is treated as dead
@@ -48,6 +55,7 @@ class Phase(Enum):
 
     WAITING_FOR_PLAYERS = auto()
     PLAYER_TURN = auto()
+    PAUSED = auto()            # a player is TEMPORARILY_DISCONNECTED
     GAME_OVER = auto()
 
 
@@ -79,8 +87,10 @@ class ScoreRecord:
 class Server:
     """Connect 4 server: event loop, lobby, match FSM, scoring."""
 
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, grace: float = DEFAULT_GRACE) -> None:
         self.port = port
+        self.grace = grace
+        self.held: dict[int, float] = {}   # slot -> rejoin deadline
         self.sel = selectors.DefaultSelector()
         self.listener: socket.socket | None = None
         self.conns: dict[socket.socket, Connection] = {}
@@ -191,8 +201,8 @@ class Server:
             chunk = conn.sock.recv(4096)
         except BlockingIOError:
             return                         # spurious wakeup
-        except OSError:                    # RST, abort, timeout
-            self.handle_disconnect(conn, "RST")
+        except OSError as err:             # RST, abort, timeout
+            self.handle_disconnect(conn, type(err).__name__)
             return
         if not chunk:                      # POSIX EOF rule
             self.handle_disconnect(conn, "EOF")
@@ -236,8 +246,8 @@ class Server:
                 del conn.tx_buf[:sent]
             except BlockingIOError:
                 pass                       # retry on EVENT_WRITE
-            except OSError:
-                self.handle_disconnect(conn, "SEND_FAIL")
+            except OSError as err:
+                self.handle_disconnect(conn, type(err).__name__)
                 return
         if not conn.tx_buf and conn.close_after_flush:
             self.close_connection(conn)
@@ -261,6 +271,7 @@ class Server:
                     and now - conn.connected_at > HANDSHAKE_TIMEOUT:
                 logger.info("Handshake timeout for %s", conn.addr)
                 self.close_connection(conn)
+        self.expire_grace(now)
 
     # ------------------------------------------------------------------
     # Dispatch and message helpers
@@ -329,6 +340,21 @@ class Server:
                 "Alias must be 1-16 letters or digits.", "CONNECT")
             return
 
+        if self.phase == Phase.PAUSED and self.engine is not None:
+            for held_slot in self.held:
+                if self.alias_of(held_slot).casefold() == alias.casefold():
+                    self.resume_player(conn, held_slot)
+                    return
+        if self.engine is not None and self.phase in (Phase.PLAYER_TURN,
+                                                      Phase.PAUSED):
+            if alias.casefold() in (self.engine.p1.casefold(),
+                                    self.engine.p2.casefold()):
+                self.reject_and_close(
+                    conn, "ERR_ALIAS_TAKEN",
+                    f"'{alias}' is still connected. Retry in a few seconds.",
+                    "CONNECT")
+                return
+
         slot = next((i for i, p in enumerate(self.players) if p is None),
                     None)
         if self.phase != Phase.WAITING_FOR_PLAYERS or slot is None:
@@ -366,8 +392,8 @@ class Server:
         self.set_phase(Phase.PLAYER_TURN)
         scores = self.scores_payload()
         for me, other in ((p1, p2), (p2, p1)):
-            if self.phase != Phase.PLAYER_TURN:
-                break                      # a send failure ended the match
+            if self.engine is None:
+                break                      # match was torn down
             logger.info("TX GAME_START to %s", me.alias)
             self.enqueue(me, encode_c4p_message(build_message(
                 "GAME_START", "SERVER", {
@@ -382,6 +408,11 @@ class Server:
 
     def handle_move(self, conn: Connection, msg: dict) -> None:
         """CS-1 / CS-2: validate, apply, and broadcast a move."""
+        if self.phase == Phase.PAUSED and conn.slot is not None:
+            self.send_error(conn, "ERR_GAME_PAUSED",
+                            "Opponent disconnected. Waiting for them to "
+                            "rejoin.", "MOVE")
+            return
         if self.phase != Phase.PLAYER_TURN or conn.slot is None \
                 or self.engine is None:
             self.send_error(conn, "ERR_NOT_IN_LOBBY",
@@ -433,8 +464,8 @@ class Server:
             "current_turn": self.engine.current_turn,
         }))
         for target in list(self.players):          # snapshot
-            if self.phase != Phase.PLAYER_TURN:
-                break                      # match ended mid-broadcast
+            if self.engine is None:
+                break                      # match was torn down
             if target is not None:
                 logger.info("TX STATE_UPDATE to %s (turn: %s)",
                             target.alias, self.engine.current_turn)
@@ -483,6 +514,7 @@ class Server:
         draining = [p for p in self.players if p is not None and not p.closed]
         self.players = [None, None]
         self.engine = None
+        self.held.clear()
         self.set_phase(Phase.WAITING_FOR_PLAYERS)
         for conn in draining:
             conn.slot = None
@@ -490,20 +522,123 @@ class Server:
             conn.close_deadline = time.monotonic() + FLUSH_TIMEOUT
             self.try_flush(conn)
 
+    def alias_of(self, slot: int) -> str:
+        """Alias that owns a seat in the current match."""
+        return self.engine.p1 if slot == 0 else self.engine.p2
+
     def handle_disconnect(self, conn: Connection, reason: str) -> None:
-        """Single entry point for every kind of disconnect."""
+        """Single entry point for every kind of disconnect.
+
+        USER_QUIT (an explicit DISCONNECT frame) forfeits at once. Every
+        other cause (EOF, reset, broken pipe, timeout) is treated as a
+        temporary drop: the match is held for the grace period.
+        """
         if conn.closed:
             return
-        logger.info("Disconnect: %s (%s)", conn.alias or conn.addr, reason)
-        in_match = (self.phase == Phase.PLAYER_TURN and self.engine
-                    and conn.slot is not None and not conn.close_after_flush)
+        logger.warning("Disconnect: %s (%s)", conn.alias or conn.addr, reason)
+        in_match = (self.phase in (Phase.PLAYER_TURN, Phase.PAUSED)
+                    and self.engine is not None and conn.slot is not None
+                    and not conn.close_after_flush)
         if not in_match:
             # Handshake, lobby, draining, or already ending: just close.
             self.close_connection(conn)
             return
-        winner = self.engine.opponent_of(conn.alias)
-        self.finish_match("FORFEIT", winner, conn,
-                          "OPPONENT_DISCONNECTED", [])
+        if reason != "USER_QUIT":
+            self.hold_player(conn, reason)
+            return
+        if self.players[1 - conn.slot] is not None:
+            winner = self.engine.opponent_of(conn.alias)
+            self.finish_match("FORFEIT", winner, conn,
+                              "OPPONENT_DISCONNECTED", [])
+        else:                              # opponent already gone: no winner
+            self.close_connection(conn)
+            self.abandon_match("last connected player quit")
+
+    def hold_player(self, conn: Connection, reason: str) -> None:
+        """Mark a player TEMPORARILY_DISCONNECTED and keep the game state."""
+        slot, alias = conn.slot, conn.alias
+        self.close_connection(conn)        # frees players[slot] only
+        self.held[slot] = time.monotonic() + self.grace
+        logger.warning("Player %s is TEMPORARILY_DISCONNECTED (%s)",
+                       alias, reason)
+        logger.info("State held in memory: move_count=%d current_turn=%s "
+                    "scores=%s", self.engine.move_count,
+                    self.engine.current_turn, self.scores_payload())
+        logger.info("Grace period: %.0f s for %s to rejoin",
+                    self.grace, alias)
+        if self.phase != Phase.PAUSED:
+            self.set_phase(Phase.PAUSED)
+        frame = encode_c4p_message(build_message("OPPONENT_STATUS", "SERVER", {
+            "status": "DISCONNECTED",
+            "player": alias,
+            "grace_seconds": int(self.grace),
+        }))
+        for target in list(self.players):
+            if target is not None:
+                logger.info("TX OPPONENT_STATUS to %s (%s DISCONNECTED)",
+                            target.alias, alias)
+                self.enqueue(target, frame)
+
+    def resume_player(self, conn: Connection, slot: int) -> None:
+        """Attach a returning player's new socket and resync both clients."""
+        alias = self.alias_of(slot)
+        conn.alias, conn.slot = alias, slot
+        self.players[slot] = conn
+        del self.held[slot]
+        logger.info("Player %s REJOINED: new socket attached to slot %d",
+                    alias, slot + 1)
+        if not self.held:
+            self.set_phase(Phase.PLAYER_TURN)
+        paused = bool(self.held)
+        scores = self.scores_payload()
+        for target in list(self.players):
+            if target is None or target.closed:
+                continue
+            other = self.alias_of(1 - target.slot)
+            logger.info("TX STATE_RESUME to %s (turn: %s)", target.alias,
+                        self.engine.current_turn)
+            self.enqueue(target, encode_c4p_message(build_message(
+                "STATE_RESUME", "SERVER", {
+                    "your_role": self.engine.roles[target.alias],
+                    "opponent_id": other,
+                    "resumed_player": alias,
+                    "rows": ROWS,
+                    "cols": COLS,
+                    "board": self.engine.board_copy(),
+                    "current_turn": self.engine.current_turn,
+                    "move_count": self.engine.move_count,
+                    "scores": scores,
+                    "paused": paused,
+                })))
+
+    def expire_grace(self, now: float) -> None:
+        """Forfeit or abandon the match when a grace period runs out."""
+        if not self.held or self.engine is None:
+            return
+        expired = [s for s, d in self.held.items() if now >= d]
+        if not expired:
+            return
+        slot = expired[0]
+        survivor = self.players[1 - slot]
+        if survivor is not None:
+            logger.warning("Grace period expired for %s: forfeit",
+                           self.alias_of(slot))
+            self.finish_match("FORFEIT", survivor.alias, None,
+                              "OPPONENT_DISCONNECTED", [])
+        elif len(expired) == len(self.held) == 2:
+            self.abandon_match("both players timed out")
+
+    def abandon_match(self, why: str) -> None:
+        """Drop a match nobody can finish. Scores are left unchanged."""
+        logger.warning("Match abandoned (%s); no score change", why)
+        self.log_fsm("CLEANUP")
+        for conn in list(self.players):
+            if conn is not None:
+                self.close_connection(conn)
+        self.players = [None, None]
+        self.engine = None
+        self.held.clear()
+        self.set_phase(Phase.WAITING_FOR_PLAYERS)
 
     def close_connection(self, conn: Connection) -> None:
         """Idempotent teardown of one connection."""
@@ -530,6 +665,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         epilog="Example: python3 server.py -p 8080")
     parser.add_argument("-p", "--port", type=port_number, required=True,
                         help="listening TCP port (1024-65535)")
+    parser.add_argument("-g", "--grace", type=float, default=DEFAULT_GRACE,
+                        help="seconds a dropped player may rejoin "
+                             f"(default {DEFAULT_GRACE:.0f})")
     return parser.parse_args(argv)
 
 
@@ -539,7 +677,7 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s [%(levelname)s] %(message)s",
                         datefmt="%H:%M:%S")
-    server = Server(args.port)
+    server = Server(args.port, args.grace)
     signal.signal(signal.SIGTERM, server.stop)
     try:
         server.start()

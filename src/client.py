@@ -14,6 +14,7 @@ import os
 import re
 import select
 import socket
+import struct
 import sys
 
 from game_engine import COLS, render_board
@@ -183,6 +184,15 @@ class GameClient:
                   f"column {move['col']}.")
             print(render_board(body["board"]))
             self.show_turn_status(body["current_turn"])
+        elif kind == "OPPONENT_STATUS":
+            if body.get("status") == "DISCONNECTED":
+                self.my_turn = False
+                print(f"\n[!] {body.get('player')} disconnected. The game is "
+                      f"paused and the server is holding the board for "
+                      f"{body.get('grace_seconds')} s.")
+                print("    Waiting for them to rejoin...")
+        elif kind == "STATE_RESUME":
+            self.show_resume(body)
         elif kind == "ERROR":
             print(f"\n[SERVER ERROR] {body.get('error_message')} "
                   f"({body.get('error_code')})")
@@ -195,6 +205,25 @@ class GameClient:
             self.show_game_over(body)
         else:
             print(f"[WARN] Ignoring unknown message type: {kind}")
+
+    def show_resume(self, body: dict) -> None:
+        """Redraw everything from a STATE_RESUME snapshot."""
+        self.role = body["your_role"]
+        self.opponent = body["opponent_id"]
+        who = body.get("resumed_player")
+        if who == self.alias:
+            print(f"\n=== Reconnected! Resuming as {self.alias} "
+                  f"({self.role}) vs {self.opponent} ===")
+        else:
+            print(f"\n=== {who} reconnected. Game resumes. ===")
+        if body.get("scores"):
+            print("Scores -", format_scores(body["scores"]))
+        print(render_board(body["board"]))
+        if body.get("paused"):
+            self.my_turn = False
+            print(f"\n{self.opponent} is still disconnected. Waiting...")
+        else:
+            self.show_turn_status(body["current_turn"])
 
     def show_game_over(self, body: dict) -> None:
         """Print the final board, result, and scores."""
@@ -229,6 +258,8 @@ class GameClient:
             msg = receive_c4p_message(self.sock)
             if msg is None:
                 print("\n[ERROR] Connection to the server was lost.")
+                print(f"If the game is still running, rejoin with the same "
+                      f"nickname: -n {self.alias}")
                 return 1
             self.handle(msg)
         return self.exit_code
@@ -244,9 +275,16 @@ def main() -> int:
     try:
         return GameClient(sock, alias).run()
     except KeyboardInterrupt:
-        send_c4p_message(sock, build_message(
-            "DISCONNECT", alias, {"reason": "USER_QUIT"}))
-        print("\nInterrupted. Left the game.")
+        # Ctrl+C simulates an abrupt drop: no DISCONNECT, and a TCP RST
+        # (SO_LINGER 0) so the server sees ConnectionResetError. The server
+        # holds the game, so rerun with the same -n to rejoin.
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                            struct.pack("ii", 1, 0))
+        except OSError:
+            pass
+        print(f"\nInterrupted. Rejoin with the same nickname (-n {alias}) "
+              "before the server's grace period ends.")
         return 0
     finally:
         sock.close()
