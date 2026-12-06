@@ -2,7 +2,7 @@
 
 - **Student:** Mitchel Mata
 - **Server name:** server.mata.edu
-- **Video walkthrough:** VIDEO_LINK_HERE
+- **Video walkthrough:** https://youtu.be/LjE_j2yyPo4
 
 A two-player Connect 4 game written in Python with sockets. One server keeps the game, and two clients connect to it over TCP. The game runs on a small network built in Cisco CML: one router, three subnets, DHCP, and DNS. If a player's connection drops, the server pauses the game and lets that player rejoin with the same nickname.
 
