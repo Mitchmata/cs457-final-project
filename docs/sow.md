@@ -3,7 +3,7 @@
 **Student Name:** Mitchel Mata  
 **Date:** 9/20/2026 
 **Course:** CS 457 - Computer Networks  
-**Target Server Domain:** `server.mata.edu
+**Target Server Domain:** `server.mata.edu`
 
 ---
 
@@ -36,7 +36,7 @@
 ### 2.1 Message Transport & Serialization Format
 - **Transport Protocol:** TCP
 - **Serialization Format:** JSON
-- **Framing Mechanism:** Newline-delimited (`\n`) JSON strings. This keeps message boundaries simple and reliable over TCP byte streams without dealing with complex binary packing.
+- **Framing Mechanism:** Each message is a 4-byte big-endian length prefix followed by a UTF-8 JSON body (maximum 64 KiB). TCP is a byte stream, so the length tells the receiver exactly where one message ends and the next begins, even when a message arrives in pieces or two arrive together.
 
 ### 2.2 Message Schema Definitions
 
@@ -47,13 +47,16 @@
 4. `MOVE` (Client -> Server): Active client sends their chosen column (0–6).
 5. `STATE_UPDATE` (Server -> Clients): Server broadcasts the updated 6x7 board state and indicates whose turn is next.
 6. `GAME_OVER` (Server -> Clients): Broadcasts the game result (winner or draw) and final board state.
-7. `ERROR` (Server -> Client): Sent to a client if they make an invalid move (column full, out of bounds, or moving out of turn).
+7. `ERROR` (Server -> Client): Sent to a client when a request is refused. The error codes are `ERR_INVALID_COLUMN`, `ERR_COLUMN_FULL`, `ERR_OUT_OF_TURN`, `ERR_GAME_PAUSED` (a move was sent while the game is paused), `ERR_LOBBY_FULL`, `ERR_ALIAS_TAKEN`, `ERR_NOT_IN_LOBBY`, and `ERR_MALFORMED_JSON`.
+8. `DISCONNECT` (Client -> Server): The player is quitting on purpose. The server counts this as a forfeit.
+9. `OPPONENT_STATUS` (Server -> Client): Added in Sprint 5. Tells a player that the opponent disconnected, and how many seconds they have to rejoin (`grace_seconds`), or that the opponent is back.
+10. `STATE_RESUME` (Server -> Clients): Added in Sprint 5. Sent to both players after a dropped player rejoins. It carries the saved game: the board, whose turn it is, the move count, the scores, and each player's role.
 
 #### Example JSON Protocol Schema:
 ```json
 {
   "msg_type": "MOVE",
-  "player_id": "Player_1",
+  "player_id": "Alice",
   "payload": {
     "col": 3
   },
@@ -65,6 +68,7 @@
 
 ### 2.3 Game State Machine (FSM) Design (Sprint 1 Deliverable)
 - **State Transitions:** Detail state flow: `INIT` -> `WAITING_FOR_PLAYERS` -> `PLAYER_TURN` -> `EVALUATE_MOVE` -> `CHECK_WIN_DRAW` -> `GAME_OVER` -> `CLEANUP`.
+- **Added in Sprint 5 (`PAUSED`):** If a player's connection drops without a `DISCONNECT` message, the server moves from `PLAYER_TURN` to `PAUSED`, keeps the board, scores, and turn in memory, and tells the other player with `OPPONENT_STATUS`. While paused, moves are refused with `ERR_GAME_PAUSED`. If the player rejoins with the same nickname within the grace period (60 seconds by default, set with `-g`), the server sends `STATE_RESUME` to both players and returns to `PLAYER_TURN`. If the grace period runs out and the other player is still connected, that player wins by forfeit. If both players are gone, the match is abandoned and the scores do not change. A `DISCONNECT` message is an immediate forfeit and skips `PAUSED`.
 
 ---
 
@@ -82,9 +86,9 @@
 
 ## 4. Coding & AI Implementation Plan (Sprint 3)
 
-- **Permitted AI Tools:** [e.g., GitHub Copilot, ChatGPT, Claude]
-- **AI Prompting & Constraint Strategy:** Explain how you will constrain AI models to generate code (in Python or your chosen language) that adheres strictly to the protocol blueprint and FSM designed in Sprints 1 & 2.
-- **Implementation Risk Management:** Detail your plan to leverage past programming experience and manage time to ensure code completion on schedule.
+- **Permitted AI Tools:** Claude (Anthropic).
+- **AI Prompting & Constraint Strategy:** I gave Claude the protocol blueprint, the state machine, and the concurrency design from Sprints 1 and 2 as the specification, and asked it to build code that follows them: the length-prefixed JSON messages, the message types, and the single-threaded `selectors` server. I then ran and tested the code myself, on my own computer and on the CML nodes, and checked the behavior against the design. My prompts are logged in `docs/ai_prompts.md`.
+- **Implementation Risk Management:** I got the game working and tested on my own computer first, then moved it onto the CML network once the routers, DHCP, and DNS were ready. This kept problems with the game separate from problems with the network.
 
 ---
 
@@ -93,17 +97,19 @@
 > For now you can use the topology below. We may update this when we get to defining subnets.
 
 ### 5.1 Subnet & Router Design
-- **Subnet A (Client 1):** `192.168.10.0/24` (Interface `Gi0/1` on Router R1)
-- **Subnet B (Client 2):** `192.168.11.0/24` (Interface `Gi0/2` on Router R1)
-- **Subnet C (Game Server):** `192.168.20.0/24` (Interface `Gi0/1` on Router R2)
-- **Router Backbone:** `10.0.0.0/30` (Interface `Gi0/0` on R1 <-> `Gi0/0` on R2)
+The final network has one router and three subnets. Nodes are named `MM-R1`, `MM-Client1`, `MM-Client2`, and `MM-Server`.
+- **Subnet A (Client 1):** `192.168.10.0/24` (Interface `Gi0/1` on Router R1, gateway `192.168.10.1`)
+- **Subnet B (Client 2):** `192.168.11.0/24` (Interface `Gi0/2` on Router R1, gateway `192.168.11.1`)
+- **Subnet C (Game Server):** `192.168.20.0/24` (Interface `Gi0/3` on Router R1, gateway `192.168.20.1`, server at `192.168.20.100`)
+- **External connector:** `Gi0/0` on R1 gets an address by DHCP from the CML external connector (`192.168.255.x`) with NAT. It is used only to install Python and git on the nodes.
+- **Change from the first plan:** the first plan used two routers (R1 and R2) with a `10.0.0.0/30` backbone. I simplified to one router for Sprint 4.
 
-### 5.2 DHCP Pools & DNS Configuration Plan
-- **Router R1 DHCP Pool 1 (`CLIENT1_POOL`):** Leases `192.168.10.10` - `192.168.10.50`, gateway `192.168.10.1`, DNS `10.0.0.2`.
-- **Router R1 DHCP Pool 2 (`CLIENT2_POOL`):** Leases `192.168.11.10` - `192.168.11.50`, gateway `192.168.11.1`, DNS `10.0.0.2`.
-- **Router R2 Authoritative DNS:** Configured with `ip dns server` and static host mapping `server.[yourlastname].edu` -> `192.168.20.100`.
+### 5.2 DHCP Pools & DNS Configuration
+- **Router R1 DHCP:** One pool for Subnet A and one for Subnet B. The clients get their address, gateway, and DNS server from R1 (Client 1 got `192.168.10.2`, Client 2 got `192.168.11.2`). The DNS server given to the clients is R1's own address on their subnet.
+- **Router R1 DNS:** Configured with `ip dns server` and the host entry `ip host server.mata.edu 192.168.20.100`, so the clients reach the game server by name.
 
 ### 5.3 Deployment Strategy & Wireshark Trace Capture
-- **CML Deployment Strategy:** Deploy `server.py` onto Subnet C node (`192.168.20.100`) behind Router R2, and `client.py` onto Subnet A and Subnet B nodes behind Router R1.
-- **Cisco Infrastructure Configuration:** Router R1 DHCP pools (`CLIENT1_POOL`, `CLIENT2_POOL`) and Router R2 authoritative DNS (`ip host server.[lastname].edu 192.168.20.100`).
-- **Wireshark Trace Capture Plan:** Capture DHCP DORA exchange (`dhcp_negotiation.pcap`) and DNS query/response resolution (`dns_lookup.pcap`).
+- **CML Deployment Strategy:** `server.py` runs on `MM-Server` (`192.168.20.100`), and `client.py` runs on `MM-Client1` and `MM-Client2`. Everything goes through `MM-R1`. The CML lab file is `docs/sprint_4_topology.yaml`.
+- **Wireshark Trace Captures:**
+  - `docs/sprint_4_dns_lookup.pcap`: the DNS query and response for `server.mata.edu` (UDP port 53).
+  - `docs/sprint_5_degraded_network.pcap`: a full game played with a link condition on the R1 to server link (100 ms delay, 20 ms jitter, 6% packet loss), made on port 8081. The Sprint 5 report analyzes the retransmissions, duplicate ACKs, and delays in it.
